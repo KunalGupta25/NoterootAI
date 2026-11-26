@@ -6,7 +6,7 @@ import {
 import { useSettingsStore } from '../../stores/settingsStore';
 import { useChatStore } from '../../stores/chatStore';
 import { BUILTIN_PROVIDERS, isBuiltinProvider, type BuiltinProvider } from '../../lib/providerConfig';
-import { AI_URL } from '../../lib/constants';
+import { aiFetch } from '../../lib/api';
 import { ChatMarkdown } from '../Markdown/ChatMarkdown';
 import {
   htmlToCompactMarkdown,
@@ -155,7 +155,7 @@ export const NoteAIPanel: React.FC<NoteAIPanelProps> = ({
     let delay = 1000;
     const fetchCapabilities = async () => {
       try {
-        const r = await fetch(`${AI_URL}/assist/capabilities`);
+        const r = await aiFetch('/assist/capabilities');
         if (r.ok) {
           const cap = await r.json();
           if (!cancelled && typeof cap.web_available === 'boolean') {
@@ -783,11 +783,11 @@ MessageRow.displayName = 'MessageRow';
       // Call /assist SSE endpoint with cold start single-retry
       let res: Response;
       try {
-        res = await fetch(`${AI_URL}/assist`, fetchOptions);
+        res = await aiFetch('/assist', fetchOptions);
       } catch (firstErr: any) {
         if (firstErr?.name !== 'AbortError') {
           await new Promise(r => setTimeout(r, 1000));
-          res = await fetch(`${AI_URL}/assist`, fetchOptions);
+          res = await aiFetch('/assist', fetchOptions);
         } else {
           throw firstErr;
         }

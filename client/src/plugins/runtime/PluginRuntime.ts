@@ -4,6 +4,13 @@ import { ThemeEngine } from './ThemeEngine';
 
 type ExtensionDescriptor = any;
 
+const HIDDEN_GLOBALS = [
+  'window', 'document', 'globalThis', 'self', 'top', 'parent', 'frames', 'opener',
+  'localStorage', 'sessionStorage', 'indexedDB', 'caches',
+  'XMLHttpRequest', 'WebSocket', 'EventSource', 'Worker', 'SharedWorker', 'BroadcastChannel',
+  'Function',
+] as const;
+
 class PluginRuntimeManager {
   private extensions = new Map<ExtensionPoint, Map<string, ExtensionDescriptor>>();
   
@@ -58,8 +65,12 @@ class PluginRuntimeManager {
     try {
       this.pluginErrors.delete(plugin.id);
       const ctx = createRestrictedContext(plugin.id);
-      
-      const wrapper = new Function('ctx', 'window', 'document', `
+
+      // Defense in depth, NOT a security boundary: plugin code still runs in the page's JavaScript realm
+      // (a determined plugin can reach the real globals, e.g. through constructor chains). These names are
+      // hidden so that honest plugins use the brokered ctx API instead of browser storage, sockets or other
+      // frames. Only install plugins from authors you trust; real isolation needs a sandboxed iframe/worker.
+      const wrapper = new Function('ctx', ...HIDDEN_GLOBALS, `
         "use strict";
         try {
           ${plugin.code}
@@ -70,8 +81,8 @@ class PluginRuntimeManager {
           throw e; // throw out to the outer try-catch
         }
       `);
-      
-      wrapper(ctx, undefined, undefined);
+
+      wrapper(ctx, ...HIDDEN_GLOBALS.map(() => undefined));
       
     } catch (err: any) {
       console.error(`Failed to execute plugin ${plugin.id}:`, err);

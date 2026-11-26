@@ -2,6 +2,7 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 
+from core.security import require_user_id
 from main import create_app
 from providers.factory import Provider, get_provider, _validate_custom_url, _provider_cache
 from schemas.ai import AssistRequest, ChatRequest, Message, AgentRequest, AgentMessage
@@ -10,6 +11,7 @@ from schemas.ai import AssistRequest, ChatRequest, Message, AgentRequest, AgentM
 @pytest.fixture
 def app_client():
     app = create_app()
+    app.dependency_overrides[require_user_id] = lambda: "user-1"
     return TestClient(app)
 
 
@@ -41,7 +43,7 @@ def test_keyless_custom_provider():
 def test_custom_provider_requires_model():
     p = get_provider("custom", "key", "http://localhost:11434/v1")
     # Calling chat without model should raise ValueError
-    with pytest.raises(ValueError, match="Model is required for custom provider"):
+    with pytest.raises(ValueError, match="No model selected"):
         async def run():
             async for _ in p.chat([Message(role="user", content="hi")], None, 0.7, 100):
                 pass
@@ -130,7 +132,7 @@ def test_agent_provider_prevalidation(app_client):
         },
     )
     assert res.status_code == 400
-    assert "Model is required" in res.json()["error"]
+    assert "No model selected" in res.json()["error"]
 
 
 def test_agent_error_stream():
@@ -163,14 +165,15 @@ def test_agent_error_stream():
 
 def test_sse_headers_returned(app_client):
     # Test that /assist returns the required SSE headers
-    with patch("routers.ai.get_provider"):
+    with patch("routers.ai.get_provider_async", new_callable=AsyncMock):
         res = app_client.post(
             "/assist",
             json={
                 "messages": [{"role": "user", "content": "hi"}],
                 "provider": "openai",
                 "api_key": "dummy",
+                "model": "test-model",
             },
         )
-        assert res.headers.get("Cache-Control") == "no-cache"
+        assert res.headers.get("Cache-Control", "").startswith("no-cache")
         assert res.headers.get("X-Accel-Buffering") == "no"

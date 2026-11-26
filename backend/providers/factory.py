@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import ipaddress
 import logging
@@ -16,11 +17,71 @@ from schemas.ai import Message
 
 logger = logging.getLogger(__name__)
 
+# Streaming reasoning models can stay silent for a long time before the first token.
+PROVIDER_TIMEOUT = httpx.Timeout(180.0, connect=10.0)
+EMBED_BATCH_SIZE = 64
+
+
+# --------------------------------------------------------------------------- errors
+
+
+class ProviderError(Exception):
+    """A provider failure translated into something the user can act on."""
+
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def classify_provider_error(err: Exception) -> tuple[int, str]:
+    """Map an exception to (http_status, friendly message).
+
+    Never returns 401: that status means "your NoteRoot session expired" to the web client,
+    and a provider rejecting the user's API key must not log them out.
+    """
+    if isinstance(err, ProviderError):
+        return err.status_code, err.message
+    if isinstance(err, ValueError):
+        return 400, str(err)
+    if isinstance(err, openai.AuthenticationError):
+        return 400, "The AI provider rejected your API key. Check the key in Settings."
+    if isinstance(err, openai.PermissionDeniedError):
+        return 400, "The AI provider denied access with this key (permission or region restriction)."
+    if isinstance(err, openai.RateLimitError):
+        return 429, "The AI provider rate limit or quota was reached. Wait a moment or check your plan."
+    if isinstance(err, openai.NotFoundError):
+        return 400, "The AI provider could not find that model. Pick another model in Settings."
+    if isinstance(err, (openai.BadRequestError, openai.UnprocessableEntityError)):
+        detail = getattr(err, "message", "") or str(err)
+        return 400, f"The AI provider rejected the request: {detail[:300]}"
+    if isinstance(err, openai.APITimeoutError):
+        return 504, "The AI provider took too long to respond. Try again or choose a faster model."
+    if isinstance(err, openai.APIConnectionError):
+        return 502, "Could not reach the AI provider. Check the endpoint URL and try again."
+    if isinstance(err, openai.APIStatusError):
+        return 502, f"The AI provider returned an error ({err.status_code})."
+    detail = str(err).strip()[:300]
+    return 502, f"The AI request failed: {detail}" if detail else "The AI request failed unexpectedly. Please try again."
+
+
+# --------------------------------------------------------------------------- SSRF guard
+
 
 def _key_sha256(key: str | None) -> str:
     if not key:
         return ""
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _is_restricted_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return not ip.is_global or ip.is_multicast
+
+
+_HOST_CHECK_TTL = 300.0
+_host_check_cache: dict[str, float] = {}
 
 
 def _validate_custom_url(url: str, environment: str) -> None:
@@ -33,35 +94,81 @@ def _validate_custom_url(url: str, environment: str) -> None:
     if not hostname:
         raise ValueError("Invalid custom base URL: missing hostname")
 
-    if environment.lower() == "development":
+    if environment.strip().lower() in ("development", "dev", "local", "test", "testing"):
         return
 
-    # Check if hostname directly represents an IP address
+    # Hostname that is already an IP literal
     try:
         ip = ipaddress.ip_address(hostname)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if _is_restricted_ip(ip):
             raise ValueError(f"Custom endpoint IP {hostname} is private or restricted")
         return
-    except ValueError as err:
-        if "is private or restricted" in str(err):
-            raise
 
-    # Resolve hostname via DNS and check all returned A/AAAA records
+    now = time.monotonic()
+    checked_at = _host_check_cache.get(hostname)
+    if checked_at is not None and now - checked_at < _HOST_CHECK_TTL:
+        return
+
+    # Resolve via DNS and check every returned A/AAAA record
     try:
         addr_info = socket.getaddrinfo(hostname, None)
     except socket.gaierror as err:
         raise ValueError(f"Could not resolve custom base URL host: {hostname}") from err
 
     for item in addr_info:
-        sockaddr = item[4]
-        ip_str = sockaddr[0]
-        ip = ipaddress.ip_address(ip_str)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        ip_str = item[4][0].split("%")[0]
+        if _is_restricted_ip(ipaddress.ip_address(ip_str)):
             raise ValueError(f"Custom endpoint host resolves to private/restricted IP: {ip_str}")
+    _host_check_cache[hostname] = now
+
+
+# --------------------------------------------------------------------------- embeddings
 
 
 FALLBACK_COLLECTION = "notes_local_hash_1536"
 _unsupported_embeddings: dict[str, float] = {}
+
+_UNSUPPORTED_HINTS = re.compile(
+    r"not support|unsupported|does not support|no endpoints|not a valid model|unknown model|invalid model|"
+    r"does not exist|not found|no such model|embeddings? (are )?not",
+    re.IGNORECASE,
+)
+
+
+def _embeddings_unsupported(err: Exception) -> bool:
+    """True only when the provider/model definitively has no embeddings endpoint.
+
+    Transient problems (rate limit, timeout, bad key, outage) must surface as errors; silently
+    indexing notes with the lexical fallback would mix vector spaces and hurt search quality.
+    """
+    if isinstance(err, openai.NotFoundError):
+        return True
+    if isinstance(
+        err,
+        (
+            openai.AuthenticationError,
+            openai.PermissionDeniedError,
+            openai.RateLimitError,
+            openai.APITimeoutError,
+            openai.APIConnectionError,
+            openai.InternalServerError,
+        ),
+    ):
+        return False
+    return bool(_UNSUPPORTED_HINTS.search(getattr(err, "message", "") or str(err)))
+
+
+# --------------------------------------------------------------------------- provider
+
+
+def _needs_completion_tokens_param(provider_name: str, model: str, base_url: str | None) -> bool:
+    """OpenAI's reasoning / GPT-5 models reject `max_tokens` and custom temperature."""
+    if provider_name != "openai" or base_url:
+        return False
+    return bool(re.match(r"^(o\d|gpt-5|gpt-6)", model.lower()))
 
 
 class Provider:
@@ -75,7 +182,7 @@ class Provider:
             self.default_model = None
         else:
             self.api_key = api_key or getattr(settings, f"{name}_api_key", "")
-            self.default_model = getattr(settings, f"default_chat_model_{name}", settings.default_chat_model_openai)
+            self.default_model = None
 
         if not self.api_key:
             raise ValueError(f"{name} API key not provided")
@@ -84,21 +191,32 @@ class Provider:
             "openai": "text-embedding-3-small",
             "openrouter": "openai/text-embedding-3-small",
             "mistral": "mistral-embed",
-            "gemini": "text-embedding-004",
+            "gemini": "gemini-embedding-2",
         }
         self.embedding_model = embedding_models.get(self.name, settings.default_embedding_model)
 
         headers = {}
         if self.name == "openrouter":
-            headers = {"HTTP-Referer": "https://noterootai.app", "X-Title": "NoteRootAI"}
+            headers = {"HTTP-Referer": "https://noteroot-ai.vercel.app", "X-Title": "NoteRootAI"}
+
+        client_kwargs: dict = {}
+        if self.name == "custom":
+            # A user-supplied endpoint must not be able to bounce requests to internal addresses.
+            client_kwargs["http_client"] = openai.DefaultAsyncHttpxClient(timeout=PROVIDER_TIMEOUT, follow_redirects=False)
 
         self.client = openai.AsyncOpenAI(
             api_key=self.api_key,
             base_url=base_url,
             default_headers=headers if headers else None,
-            timeout=httpx.Timeout(60.0, connect=10.0),
+            timeout=PROVIDER_TIMEOUT,
             max_retries=1,
+            **client_kwargs,
         )
+
+    @property
+    def embed_key(self) -> str:
+        """Identifies the embedding space; notes are re-embedded when it changes."""
+        return f"{self.name}|{self.base_url or ''}|{self.embedding_model}"
 
     def collection_name(self, model: str | None = None, dimension: int | None = None) -> str:
         emb_model = model or self.embedding_model or "default"
@@ -126,12 +244,17 @@ class Provider:
             del _unsupported_embeddings[cache_key]
 
         try:
-            result = await self.client.embeddings.create(input=texts, model=self.embedding_model)
-            embeddings = [item.embedding for item in result.data]
+            embeddings: list[list[float]] = []
+            for start in range(0, len(texts), EMBED_BATCH_SIZE):
+                result = await self.client.embeddings.create(
+                    input=texts[start : start + EMBED_BATCH_SIZE], model=self.embedding_model
+                )
+                embeddings.extend(item.embedding for item in result.data)
             dim = len(embeddings[0]) if embeddings else 1536
-            coll = self.collection_name(self.embedding_model, dim)
-            return embeddings, coll
+            return embeddings, self.collection_name(self.embedding_model, dim)
         except Exception as err:
+            if not _embeddings_unsupported(err):
+                raise
             logger.info("Embeddings unsupported for %s (%s); negative caching for 10m", self.name, err)
             _unsupported_embeddings[cache_key] = now
             return [self._local_embedding(text) for text in texts], FALLBACK_COLLECTION
@@ -140,16 +263,43 @@ class Provider:
         embeddings, _ = await self.embed_with_collection(texts)
         return embeddings
 
+    async def _create_completion(self, kwargs: dict):
+        """Create a completion, adapting once or twice to parameters the model refuses."""
+        model = kwargs["model"]
+        if _needs_completion_tokens_param(self.name, model, self.base_url):
+            kwargs["max_completion_tokens"] = kwargs.pop("max_tokens", None)
+            kwargs.pop("temperature", None)
+
+        for attempt in range(3):
+            try:
+                return await self.client.chat.completions.create(**kwargs)
+            except (openai.BadRequestError, openai.UnprocessableEntityError) as err:
+                text = (getattr(err, "message", "") or str(err)).lower()
+                changed = False
+                if "max_tokens" in text and "max_completion_tokens" in text and "max_tokens" in kwargs:
+                    kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+                    changed = True
+                elif "temperature" in text and "temperature" in kwargs:
+                    kwargs.pop("temperature")
+                    changed = True
+                elif "stream_options" in text and "stream_options" in kwargs:
+                    kwargs.pop("stream_options")
+                    changed = True
+                if not changed or attempt == 2:
+                    raise
+
     async def chat(self, messages: list[Message], model: str | None, temperature: float, max_tokens: int) -> AsyncGenerator[str, None]:
         resolved_model = model or self.default_model
         if not resolved_model:
-            raise ValueError("Model is required for custom provider")
-        stream = await self.client.chat.completions.create(
-            model=resolved_model,
-            messages=[{"role": message.role, "content": message.content} for message in messages],
-            temperature=temperature,
-            max_tokens=max_tokens,
-            stream=True,
+            raise ValueError("No model selected. Fetch available models from the provider and pick one.")
+        stream = await self._create_completion(
+            {
+                "model": resolved_model,
+                "messages": [{"role": message.role, "content": message.content} for message in messages],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stream": True,
+            }
         )
         async for chunk in stream:
             if chunk.choices and chunk.choices[0].delta.content:
@@ -165,7 +315,7 @@ class Provider:
     ) -> AsyncGenerator[dict, None]:
         resolved_model = model or self.default_model
         if not resolved_model:
-            raise ValueError("Model is required for custom provider")
+            raise ValueError("No model selected. Fetch available models from the provider and pick one.")
 
         req_kwargs: dict = {
             "model": resolved_model,
@@ -173,18 +323,12 @@ class Provider:
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         if extra_body:
             req_kwargs["extra_body"] = extra_body
 
-        stream = None
-        try:
-            stream = await self.client.chat.completions.create(
-                **req_kwargs,
-                stream_options={"include_usage": True},
-            )
-        except Exception:
-            stream = await self.client.chat.completions.create(**req_kwargs)
+        stream = await self._create_completion(req_kwargs)
 
         finish_reason = None
         async for chunk in stream:
@@ -209,14 +353,16 @@ class Provider:
         import json
         resolved_model = model or self.default_model
         if not resolved_model:
-            raise ValueError("Model is required for custom provider")
-        stream = await self.client.chat.completions.create(
-            model=resolved_model,
-            messages=messages,
-            tools=tools,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            stream=True,
+            raise ValueError("No model selected. Fetch available models from the provider and pick one.")
+        stream = await self._create_completion(
+            {
+                "model": resolved_model,
+                "messages": messages,
+                "tools": tools,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stream": True,
+            }
         )
         calls: dict[int, dict] = {}
         async for chunk in stream:
@@ -241,14 +387,16 @@ class Provider:
             response = await self.client.models.list()
             raw_models: list[str] = [m.id for m in response.data if hasattr(m, "id")]
             if self.name == "openai":
-                excluded_prefixes = ("text-embedding", "whisper", "tts", "dall-e", "text-moderation", "babbage", "davinci")
+                excluded_prefixes = ("text-embedding", "whisper", "tts", "dall-e", "text-moderation", "babbage", "davinci", "gpt-image", "sora", "omni-moderation")
                 chat_models = [m for m in raw_models if not any(m.startswith(p) for p in excluded_prefixes)]
+
                 def sort_key(name: str):
-                    if name.startswith(("gpt-4o", "o1", "o3", "gpt-4")):
+                    if name.startswith(("gpt-6", "gpt-5", "gpt-4o", "o1", "o3", "o4", "gpt-4")):
                         return (0, name)
                     if "gpt" in name:
                         return (1, name)
                     return (2, name)
+
                 chat_models.sort(key=sort_key)
                 return chat_models or raw_models
             elif self.name == "gemini":
@@ -259,8 +407,11 @@ class Provider:
             raw_models.sort()
             return raw_models
         except Exception as err:
-            logger.exception("Failed to list models for %s: %s", self.name, err)
+            logger.warning("Failed to list models for %s: %s", self.name, err)
             raise
+
+
+# --------------------------------------------------------------------------- factory
 
 
 _CACHE_MAX_SIZE = 16
@@ -315,3 +466,8 @@ def get_provider(name: str = "openai", api_key: str | None = None, custom_base_u
 
     _provider_cache[cache_key] = (provider, now)
     return provider
+
+
+async def get_provider_async(name: str = "openai", api_key: str | None = None, custom_base_url: str | None = None) -> Provider:
+    """get_provider without blocking the event loop on the DNS lookup used by the SSRF guard."""
+    return await asyncio.to_thread(get_provider, name, api_key, custom_base_url)

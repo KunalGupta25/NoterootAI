@@ -5,7 +5,7 @@ import ReactMarkdown from 'react-markdown';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { useNoteStore } from '../../stores/noteStore';
 
-import { AI_URL } from '../../lib/constants';
+import { aiFetch } from '../../lib/api';
 import { isBuiltinProvider } from '../../lib/providerConfig';
 import { CodeBlock } from '../Markdown/CodeBlock';
 
@@ -100,7 +100,7 @@ export default function AgentPanel() {
     setPendingTool(null);
 
     try {
-      const res = await fetch(`${AI_URL}/agent`, {
+      const res = await aiFetch('/agent', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

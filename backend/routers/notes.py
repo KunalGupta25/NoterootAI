@@ -1,12 +1,13 @@
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from pymongo.errors import DuplicateKeyError
 
 from core.dependencies import require_database
 from core.security import require_user_id
 from schemas.notes import NotePayload
-from services.note_service import delete_note_from_graph, now, sync_note
+from services.note_service import delete_note_from_graph, now, safe_sync_note
 
 router = APIRouter(prefix="/api/notes", tags=["notes"])
 
@@ -15,6 +16,10 @@ def public_note(note: dict) -> dict:
     note = dict(note)
     note["_id"] = str(note["_id"])
     return note
+
+
+def _not_found() -> HTTPException:
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
 
 
 @router.post("/", status_code=status.HTTP_201_CREATED)
@@ -33,7 +38,7 @@ async def create_note(
         if "duplicate key" in str(error).lower():
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A note with this ID already exists") from error
         raise
-    await sync_note(note)
+    await safe_sync_note(note)
     return public_note(note)
 
 
@@ -55,7 +60,7 @@ async def get_note(
 ) -> dict:
     note = await database.notes.find_one({"_id": note_id, "userId": user_id})
     if not note:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+        raise _not_found()
     return public_note(note)
 
 
@@ -68,7 +73,8 @@ async def update_note(
 ) -> dict:
     existing = await database.notes.find_one({"_id": note_id})
     if existing and existing.get("userId") != user_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Unauthorized to update this note")
+        # Same answer as for a missing note: do not reveal that someone else owns this id.
+        raise _not_found()
     note = payload.model_dump(by_alias=True, exclude={"_id"})
     note.update({"_id": note_id, "userId": user_id, "updatedAt": now()})
     if existing:
@@ -76,8 +82,13 @@ async def update_note(
         note["backlinks"] = existing.get("backlinks", [])
     else:
         note.update({"createdAt": now(), "backlinks": []})
-    await database.notes.replace_one({"_id": note_id}, note, upsert=True)
-    await sync_note(note, update_links=True)
+    try:
+        # Filtering on userId as well closes the race between the ownership check above and this write:
+        # if another user claimed the id in between, the upsert collides on _id instead of overwriting.
+        await database.notes.replace_one({"_id": note_id, "userId": user_id}, note, upsert=True)
+    except DuplicateKeyError as error:
+        raise _not_found() from error
+    await safe_sync_note(note, update_links=True)
     return public_note(note)
 
 
@@ -89,6 +100,6 @@ async def delete_note(
 ) -> dict[str, str]:
     result = await database.notes.delete_one({"_id": note_id, "userId": user_id})
     if not result.deleted_count:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
-    await delete_note_from_graph(note_id)
+        raise _not_found()
+    await delete_note_from_graph(note_id, user_id)
     return {"message": "Note deleted"}

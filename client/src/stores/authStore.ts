@@ -18,11 +18,16 @@ interface AuthState {
 }
 
 async function authRequest(path: string, body: Record<string, string>) {
-  const res = await fetch(`${SYNC_URL}/api/auth/${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${SYNC_URL}/api/auth/${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error(`Can't reach the NoteRoot server (${SYNC_URL}). Check your connection and try again.`);
+  }
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

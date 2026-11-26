@@ -2,7 +2,7 @@ import { useState, useRef, useEffect, useCallback } from 'react';
 import { useSettingsStore } from '../stores/settingsStore';
 import { useChatStore } from '../stores/chatStore';
 import { isBuiltinProvider, BUILTIN_PROVIDERS, type BuiltinProvider } from '../lib/providerConfig';
-import { AI_URL } from '../lib/constants';
+import { aiFetch } from '../lib/api';
 import {
   Sparkles, Send, Search,
   Paperclip, Copy, Check, Bot, AlertTriangle, Settings as SettingsIcon, Trash2
@@ -107,7 +107,7 @@ export default function AIChatPage() {
 
     try {
       const { apiKey, customBaseUrl } = getApiInfo();
-      const res = await fetch(`${AI_URL}/chat`, {
+      const res = await aiFetch('/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -2,7 +2,11 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# Trust X-Forwarded-For only from private-network peers (Dokploy's Traefik reaches the container over the
+# Docker network). The real visitor IP then drives rate limiting, and a client hitting a published port
+# directly cannot spoof it.
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
+    FORWARDED_ALLOW_IPS="127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

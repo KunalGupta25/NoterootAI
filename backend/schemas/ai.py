@@ -4,17 +4,17 @@ from pydantic import BaseModel, Field, model_validator
 
 
 class EmbedRequest(BaseModel):
-    note_id: str
-    title: str
-    content: str
-    tags: list[str] = []
+    note_id: str = Field(..., min_length=1, max_length=100)
+    title: str = Field(..., max_length=500)
+    content: str = Field(..., max_length=500_000)
+    tags: list[str] = Field(default_factory=list, max_length=50)
     provider: str = "openai"
     api_key: str | None = None
     custom_base_url: str | None = None
 
 
 class EmbedBulkRequest(BaseModel):
-    notes: list[EmbedRequest]
+    notes: list[EmbedRequest] = Field(..., max_length=50)
 
 
 class EmbedResponse(BaseModel):
@@ -51,7 +51,7 @@ class ChatRequest(BaseModel):
 
 
 class SearchRequest(BaseModel):
-    query: str
+    query: str = Field(..., max_length=8000)
     provider: str = "openai"
     api_key: str | None = None
     custom_base_url: str | None = None
@@ -71,9 +71,9 @@ class SearchResponse(BaseModel):
 
 
 class SuggestRequest(BaseModel):
-    note_id: str
-    title: str
-    content: str
+    note_id: str = Field(..., max_length=100)
+    title: str = Field(..., max_length=500)
+    content: str = Field(..., max_length=500_000)
     provider: str = "openai"
     api_key: str | None = None
     custom_base_url: str | None = None

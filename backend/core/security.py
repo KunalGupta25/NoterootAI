@@ -1,30 +1,44 @@
 import hashlib
+import logging
 import os
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
 import bcrypt
+import jwt
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import HTTPException, Request, status
-from jose import JWTError, jwt
 
 from config import get_settings
 
 TOKEN_EXPIRES_DAYS = 7
 ALGORITHM = "HS256"
+MIN_PRODUCTION_SECRET_LENGTH = 32
+MAX_PASSWORD_BYTES = 72  # bcrypt ignores everything past 72 bytes
+_DEV_JWT_SECRET = "noteroot-dev-secret-change-me"
+logger = logging.getLogger(__name__)
+
+
+@lru_cache
+def _warn_short_secret() -> None:
+    logger.warning("JWT_SECRET is shorter than %d characters; use a long random value.", MIN_PRODUCTION_SECRET_LENGTH)
 
 
 def _jwt_secret() -> str:
     settings = get_settings()
     if settings.jwt_secret:
+        if settings.is_production and len(settings.jwt_secret) < MIN_PRODUCTION_SECRET_LENGTH:
+            _warn_short_secret()
         return settings.jwt_secret
-    if settings.environment == "production":
+    if settings.is_production:
         raise RuntimeError("JWT_SECRET must be configured in production")
-    return "noteroot-dev-secret-change-me"
+    return _DEV_JWT_SECRET
 
 
 def create_access_token(user_id: str) -> str:
-    expires_at = datetime.now(timezone.utc) + timedelta(days=TOKEN_EXPIRES_DAYS)
-    return jwt.encode({"userId": user_id, "exp": expires_at}, _jwt_secret(), algorithm=ALGORITHM)
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(days=TOKEN_EXPIRES_DAYS)
+    return jwt.encode({"userId": user_id, "iat": now, "exp": expires_at}, _jwt_secret(), algorithm=ALGORITHM)
 
 
 async def require_user_id(request: Request) -> str:
@@ -35,7 +49,7 @@ async def require_user_id(request: Request) -> str:
     try:
         payload = jwt.decode(token, _jwt_secret(), algorithms=[ALGORITHM])
         user_id = payload.get("userId")
-    except JWTError as error:
+    except jwt.PyJWTError as error:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token") from error
     if not isinstance(user_id, str) or not user_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token")
@@ -47,11 +61,25 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, password_hash: str) -> bool:
-    return bcrypt.checkpw(password.encode(), password_hash.encode())
+    try:
+        return bcrypt.checkpw(password.encode()[:MAX_PASSWORD_BYTES], password_hash.encode())
+    except (ValueError, TypeError):
+        return False
+
+
+@lru_cache
+def _dummy_hash() -> str:
+    return hash_password("noteroot-timing-equalizer")
+
+
+def burn_password_check(password: str) -> None:
+    """Spend the same time as a real check so login timing does not reveal which emails exist."""
+    verify_password(password, _dummy_hash())
 
 
 def _encryption_key() -> bytes:
-    configured = get_settings().encryption_key
+    settings = get_settings()
+    configured = settings.encryption_key
     if configured:
         try:
             key = bytes.fromhex(configured)
@@ -60,9 +88,9 @@ def _encryption_key() -> bytes:
         if len(key) != 32:
             raise RuntimeError("ENCRYPTION_KEY must contain 32 bytes encoded as hexadecimal")
         return key
-    if get_settings().environment == "production":
+    if settings.is_production:
         raise RuntimeError("ENCRYPTION_KEY must be configured in production")
-    return hashlib.scrypt(b"noteroot-dev-secret-change-me", salt=b"salt", n=16384, r=8, p=1, dklen=32)
+    return hashlib.scrypt(_DEV_JWT_SECRET.encode(), salt=b"salt", n=16384, r=8, p=1, dklen=32)
 
 
 def encrypt(value: str) -> str:
@@ -71,7 +99,7 @@ def encrypt(value: str) -> str:
     iv = os.urandom(16)
     encrypted = AESGCM(_encryption_key()).encrypt(iv, value.encode(), None)
     ciphertext, auth_tag = encrypted[:-16], encrypted[-16:]
-    # Keep the Node.js `iv:authTag:ciphertext` format until Express is retired.
+    # `iv:authTag:ciphertext` format kept so previously stored values stay readable.
     return f"{iv.hex()}:{auth_tag.hex()}:{ciphertext.hex()}"
 
 

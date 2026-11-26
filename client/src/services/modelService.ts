@@ -1,4 +1,4 @@
-import { AI_URL } from '../lib/constants';
+import { aiFetch } from '../lib/api';
 
 export interface FetchModelsOptions {
   provider: string;
@@ -18,7 +18,7 @@ export async function fetchAvailableModels({
 }: FetchModelsOptions): Promise<string[]> {
   // 1. Try NoteRoot backend bridge
   try {
-    const res = await fetch(`${AI_URL}/models`, {
+    const res = await aiFetch('/models', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

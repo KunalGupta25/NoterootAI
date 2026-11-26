@@ -1,10 +1,32 @@
 import asyncio
+import hashlib
+import html
+import json
+import logging
 import re
+from collections.abc import AsyncGenerator, AsyncIterator
+from typing import Any
 
 from bs4 import BeautifulSoup
-from providers.factory import get_provider
-from schemas.ai import ChatRequest, EmbedRequest, SearchRequest, SearchResponse, SearchResult, SuggestRequest, SuggestResponse, SuggestResult
+
+from providers.factory import classify_provider_error, get_provider
+from schemas.ai import (
+    AssistRequest,
+    ChatRequest,
+    EmbedRequest,
+    Message,
+    SearchRequest,
+    SearchResponse,
+    SearchResult,
+    SuggestRequest,
+    SuggestResponse,
+    SuggestResult,
+)
 from services.vector_store import vector_store
+
+logger = logging.getLogger(__name__)
+
+KEEPALIVE_SECONDS = 15.0
 
 
 def split_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> list[str]:
@@ -27,40 +49,79 @@ def split_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> list[st
     return chunks
 
 
-async def embed_note(request: EmbedRequest) -> int:
-    import hashlib
+async def with_keepalive(source: AsyncIterator[Any], interval: float = KEEPALIVE_SECONDS) -> AsyncGenerator[Any, None]:
+    """Yield items from ``source``, or ``None`` whenever ``interval`` seconds pass without one.
+
+    The source runs in its own task. Wrapping ``__anext__()`` in ``asyncio.wait_for`` would cancel
+    the generator on the first quiet period (slow reasoning models!) and silently end the answer.
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+    sentinel = object()
+
+    async def pump() -> None:
+        try:
+            async for item in source:
+                await queue.put(item)
+        except Exception as err:  # delivered to the consumer below
+            await queue.put(err)
+        finally:
+            await queue.put(sentinel)
+
+    task = asyncio.create_task(pump())
+    try:
+        while True:
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=interval)
+            except TimeoutError:
+                yield None
+                continue
+            if item is sentinel:
+                return
+            if isinstance(item, Exception):
+                raise item
+            yield item
+    finally:
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+async def embed_note(request: EmbedRequest, user_id: str) -> int:
+    provider = get_provider(request.provider, request.api_key, request.custom_base_url)
     content_hash = hashlib.sha256(f"{request.title}\n{request.content}".encode("utf-8")).hexdigest()
-    existing_hash = await vector_store.get_note_content_hash(request.note_id)
-    if existing_hash and existing_hash == content_hash:
+    state = await vector_store.get_note_embed_state(user_id, request.note_id)
+    if state and state.get("contentHash") == content_hash and state.get("embedKey") == provider.embed_key:
         return 0
 
-    provider = get_provider(request.provider, request.api_key, request.custom_base_url)
     text = BeautifulSoup(request.content, "html.parser").get_text(separator="\n\n", strip=True)
     chunks = split_text(f"Title: {request.title}\nTags: {', '.join(request.tags)}\n\n{text}")
-    if not chunks:
+    if not text.strip():
+        # An emptied note must not stay searchable under its old text.
+        await vector_store.clear_note(user_id, request.note_id, content_hash, provider.embed_key)
         return 0
 
     embeddings, collection = await provider.embed_with_collection(chunks)
     await vector_store.upsert(
         collection=collection,
+        user_id=user_id,
         note_id=request.note_id,
         title=request.title,
         tags=request.tags,
         documents=chunks,
         embeddings=embeddings,
         content_hash=content_hash,
+        embed_key=provider.embed_key,
     )
     return len(chunks)
 
 
-async def search_notes(request: SearchRequest) -> SearchResponse:
+async def search_notes(request: SearchRequest, user_id: str) -> SearchResponse:
     provider = get_provider(request.provider, request.api_key, request.custom_base_url)
     embeddings, collection = await provider.embed_with_collection([request.query])
-    result = await vector_store.search(
-        collection,
-        embeddings[0],
-        request.top_k,
-    )
+    # Several chunks of one note can match; over-fetch so de-duplication still leaves top_k notes.
+    result = await vector_store.search(collection, embeddings[0], request.top_k * 3, user_id)
     found: list[SearchResult] = []
     seen: set[str] = set()
     for item in result:
@@ -75,17 +136,28 @@ async def search_notes(request: SearchRequest) -> SearchResponse:
             score=float(item["score"]),
             tags=item.get("tags") or [],
         ))
+        if len(found) >= request.top_k:
+            break
     return SearchResponse(results=found)
 
 
-async def suggest_notes(request: SuggestRequest) -> SuggestResponse:
-    results = await search_notes(SearchRequest(query=f"Title: {request.title}\n{request.content}", provider=request.provider, api_key=request.api_key, custom_base_url=request.custom_base_url, top_k=request.top_k + 1))
+async def suggest_notes(request: SuggestRequest, user_id: str) -> SuggestResponse:
+    results = await search_notes(
+        SearchRequest(
+            query=f"Title: {request.title}\n{request.content}"[:8000],
+            provider=request.provider,
+            api_key=request.api_key,
+            custom_base_url=request.custom_base_url,
+            top_k=request.top_k + 1,
+        ),
+        user_id,
+    )
     related = [SuggestResult(note_id=item.note_id, title=item.title, reason="Semantic similarity", score=item.score) for item in results.results if item.note_id != request.note_id][: request.top_k]
     phrases = {phrase.strip() for phrase in re.findall(r"\b[A-Z][a-zA-Z\s]+[A-Z][a-z]+\b", request.content) if 5 < len(phrase.strip()) < 30}
     return SuggestResponse(related=related, suggested_links=list(phrases)[:5])
 
 
-async def chat(request: ChatRequest):
+async def chat(request: ChatRequest, user_id: str):
     try:
         provider = get_provider(request.provider, request.api_key, request.custom_base_url)
         context: list[str] = []
@@ -93,28 +165,31 @@ async def chat(request: ChatRequest):
             context.append(BeautifulSoup(request.context_note_content, "html.parser").get_text(separator="\n\n", strip=True)[:4000])
         if request.use_vault and request.messages:
             try:
-                matches = await search_notes(SearchRequest(query=request.messages[-1].content, provider=request.provider, api_key=request.api_key, custom_base_url=request.custom_base_url))
+                matches = await search_notes(
+                    SearchRequest(
+                        query=request.messages[-1].content[:2000],
+                        provider=request.provider,
+                        api_key=request.api_key,
+                        custom_base_url=request.custom_base_url,
+                    ),
+                    user_id,
+                )
                 context.extend(item.excerpt for item in matches.results)
-            except Exception:
+            except Exception as err:
                 # Vault search unavailable or no indexed notes; proceed with normal conversation
-                pass
+                logger.info("Vault search skipped for chat: %s", err)
         messages = list(request.messages)
         if context:
-            from schemas.ai import Message
             messages.insert(0, Message(role="system", content="Answer using the following vault context:\n\n" + "\n\n".join(context)))
         async for chunk in provider.chat(messages, request.model, request.temperature, request.max_tokens):
             yield chunk
     except Exception as err:
-        import logging
-        logging.exception("Chat generation error: %s", err)
-        yield f"\n\n[Error from {request.provider}: {str(err)}]"
+        logger.warning("Chat generation error: %s", err, exc_info=True)
+        _, message = classify_provider_error(err)
+        yield f"\n\n[Error from {request.provider}: {message}]"
 
 
-async def assist(request: "AssistRequest"):
-    import html
-    import json
-    import logging
-    from schemas.ai import AssistRequest
+async def assist(request: AssistRequest, user_id: str):
     from services.web_search import web_search_service
 
     try:
@@ -147,7 +222,8 @@ async def assist(request: "AssistRequest"):
                         api_key=request.api_key,
                         custom_base_url=request.custom_base_url,
                         top_k=request.vault.top_k + 2,
-                    )
+                    ),
+                    user_id,
                 )
                 total_vault_chars = 0
                 max_vault_chars = 2400  # ~600 tokens
@@ -175,7 +251,7 @@ async def assist(request: "AssistRequest"):
                     if len(vault_tags) >= request.vault.top_k:
                         break
             except Exception as v_err:
-                logging.warning("Vault search skipped: %s", v_err)
+                logger.warning("Vault search skipped: %s", v_err)
 
         web_tags: list[str] = []
         web_meta: list[dict] = []
@@ -195,7 +271,7 @@ async def assist(request: "AssistRequest"):
                         web_tags.append(f'<web n="{idx}" url="{w_url}" title="{w_title}">\n{safe_snippet}\n</web>')
                         web_meta.append({"n": idx, "title": w.get("title"), "url": w.get("url")})
                 except Exception as w_err:
-                    logging.warning("Web search skipped: %s", w_err)
+                    logger.warning("Web search skipped: %s", w_err)
             elif request.provider == "openrouter":
                 # Use OpenRouter's web plugin via extra_body
                 extra_body = {"plugins": [{"id": "web"}]}
@@ -237,14 +313,10 @@ async def assist(request: "AssistRequest"):
             extra_body=extra_body,
         )
         has_sent_done = False
-        while True:
-            try:
-                chunk = await asyncio.wait_for(stream_gen.__anext__(), timeout=15.0)
-            except TimeoutError:
+        async for chunk in with_keepalive(stream_gen):
+            if chunk is None:
                 yield ": ping\n\n"
                 continue
-            except StopAsyncIteration:
-                break
             if chunk.get("type") == "done":
                 has_sent_done = True
             yield f"data: {json.dumps(chunk)}\n\n"
@@ -255,9 +327,7 @@ async def assist(request: "AssistRequest"):
         yield "data: [DONE]\n\n"
 
     except Exception as err:
-        import json
-        import logging
-        logging.exception("Assist error: %s", err)
-        yield f"data: {json.dumps({'type': 'error', 'error': str(err)})}\n\n"
+        logger.warning("Assist error: %s", err, exc_info=True)
+        _, message = classify_provider_error(err)
+        yield f"data: {json.dumps({'type': 'error', 'error': message})}\n\n"
         yield "data: [DONE]\n\n"
-

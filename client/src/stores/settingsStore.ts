@@ -11,6 +11,28 @@ export type { CustomProviderConfig };
 
 type Theme = 'light' | 'dark';
 
+// Model selection is user-driven: the list comes from each provider's /models endpoint
+// and the user picks one. No model ids are hard-coded; when a saved choice disappears from the
+// provider's list, pickModel() chooses a sensible general-purpose chat model by name pattern.
+const MODEL_PREFERENCES: Record<string, RegExp[]> = {
+  openai: [/mini/i, /^gpt/i],
+  gemini: [/flash/i],
+  mistral: [/small/i, /medium/i, /large/i],
+  groq: [/versatile/i, /instant/i],
+  openrouter: [/^openrouter\/auto$/i],
+};
+const MODEL_AVOID = /(lite|tts|image|live|embed|audio|vision|robotics|preview|exp)/i;
+
+function pickModel(provider: string, models: string[]): string {
+  for (const pattern of MODEL_PREFERENCES[provider] ?? []) {
+    const stable = models.find((m) => pattern.test(m) && !MODEL_AVOID.test(m));
+    if (stable) return stable;
+    const any = models.find((m) => pattern.test(m));
+    if (any) return any;
+  }
+  return models[0];
+}
+
 interface SettingsState {
   // ── Appearance ────────────────────────────────────────────────
   theme: Theme;
@@ -104,13 +126,7 @@ export const useSettingsStore = create<SettingsState>()(
       },
 
       // ── Model selection ────────────────────────────────────────
-      providerModels: {
-        openai: 'gpt-4o-mini',
-        gemini: 'gemini-2.0-flash',
-        mistral: 'mistral-large-latest',
-        groq: 'llama-3.3-70b-versatile',
-        openrouter: 'deepseek/deepseek-r1',
-      },
+      providerModels: {},
       setProviderModel: (provider, model) =>
         set((s) => ({ providerModels: { ...s.providerModels, [provider]: model } })),
       getProviderModel: (provider) => {
@@ -124,7 +140,16 @@ export const useSettingsStore = create<SettingsState>()(
       // ── Fetched available models per provider ──────────────────
       fetchedModels: {},
       setFetchedModels: (provider, models) =>
-        set((s) => ({ fetchedModels: { ...s.fetchedModels, [provider]: models } })),
+        set((s) => {
+          const next: Partial<SettingsState> = { fetchedModels: { ...s.fetchedModels, [provider]: models } };
+          // A saved model the provider no longer offers (retired / renamed) would make every AI call fail,
+          // so move to a model the provider does list. A still-valid choice is never touched.
+          const selected = s.providerModels[provider];
+          if (provider in MODEL_PREFERENCES && models.length > 0 && (!selected || !models.includes(selected))) {
+            next.providerModels = { ...s.providerModels, [provider]: pickModel(provider, models) };
+          }
+          return next;
+        }),
 
       // ── Custom providers ───────────────────────────────────────
       customProviders: [],
@@ -337,9 +362,17 @@ export const useSettingsStore = create<SettingsState>()(
             persisted.providerModels.gemini = 'gemini-2.0-flash';
           }
         }
+        if (version < 6 && persisted?.providerModels) {
+          // Selections for models the providers have since shut down are dropped; the next model fetch
+          // (Settings → provider) picks one the provider really offers.
+          const models = persisted.providerModels as Record<string, string>;
+          if (/^gemini-(1\.5|2\.0)/.test(models.gemini ?? '') || models.gemini === 'gemini-2.5-flash') delete models.gemini;
+          if (/^(gpt-4-turbo|gpt-4$|gpt-3\.5)/.test(models.openai ?? '')) delete models.openai;
+          if (/^mixtral/.test(models.groq ?? '')) delete models.groq;
+        }
         return persisted;
       },
-      version: 5,
+      version: 6,
     }
   )
 );

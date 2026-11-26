@@ -4,7 +4,7 @@ import { Sparkles, Bot, PanelRightClose, Send, User, Copy, Check, Trash2, Chevro
 import { useNoteStore } from '../../stores/noteStore';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { BUILTIN_PROVIDERS, isBuiltinProvider } from '../../lib/providerConfig';
-import { AI_URL } from '../../lib/constants';
+import { aiFetch } from '../../lib/api';
 import ReactMarkdown from 'react-markdown';
 import { CodeBlock } from '../Markdown/CodeBlock';
 import AgentPanel from './AgentPanel';
@@ -192,7 +192,7 @@ export default function AISidebar({ setAiOpen }: { setAiOpen: (open: boolean) =>
       if (cancelled || !note || !note.content.trim()) return;
       setLoadingSuggestions(true);
       try {
-        const res = await fetch(`${AI_URL}/suggest`, {
+        const res = await aiFetch('/suggest', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -237,7 +237,7 @@ export default function AISidebar({ setAiOpen }: { setAiOpen: (open: boolean) =>
 
     try {
       const currentNote = currentNoteId ? await getNote(currentNoteId) : null;
-      const res = await fetch(`${AI_URL}/chat`, {
+      const res = await aiFetch('/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

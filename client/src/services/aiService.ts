@@ -1,6 +1,6 @@
 import { useSettingsStore } from '../stores/settingsStore';
 import { isBuiltinProvider } from '../lib/providerConfig';
-import { AI_URL } from '../lib/constants';
+import { aiFetch, readApiError } from '../lib/api';
 import type { Note } from '../stores/noteStore';
 
 const EMBED_DEBOUNCE_MS = 1200;
@@ -41,7 +41,7 @@ async function sendEmbedRequest(note: Note) {
   }
 
   try {
-    const res = await fetch(`${AI_URL}/embed`, {
+    const res = await aiFetch('/embed', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -56,7 +56,7 @@ async function sendEmbedRequest(note: Note) {
     });
 
     if (!res.ok) {
-      console.warn('AI embed failed:', await res.text());
+      console.warn('AI embed failed:', await readApiError(res));
     }
   } catch (err) {
     console.warn('AI service unreachable for embed:', err);

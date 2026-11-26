@@ -3,6 +3,12 @@ import type { ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import App from './App.tsx'
 import './index.css'
+import { AUTH_EXPIRED_EVENT } from './lib/api'
+import { performLogout } from './lib/sessionManager'
+
+// The backend answered 401: the session token is expired or invalid, so sign out cleanly instead of
+// leaving every AI/sync call failing silently.
+window.addEventListener(AUTH_EXPIRED_EVENT, () => performLogout('/'))
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   constructor(props: { children: ReactNode }) {

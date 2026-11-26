@@ -22,7 +22,7 @@ NoteRoot AI is architected as an **offline-first, hybrid cloud-synchronized syst
    - **State Hydration:** Five modular Zustand stores manage authentication, note tree models, real-time sync queues, chat conversations, and plugin sandboxing.
 
 2. **Application Tier (FastAPI Gateway):**
-   - Asynchronous Python service deployed as a single Docker container on Render (`render.yaml`, one gunicorn worker).
+   - Asynchronous Python service deployed as a single Docker container on Dokploy (`backend/Dockerfile`, one gunicorn worker; `render.yaml` kept as an alternative).
    - Handles token validation, password hashing (bcrypt), note lifecycle CRUD, rate-limiting (`slowapi`), and proxying to OpenAI-compatible AI providers (OpenAI, Gemini, Mistral, Groq, OpenRouter — BYOK keys or server-side defaults) with optional web search (Tavily, Brave, SearXNG).
    - Maintains the knowledge graph: extracts `[[Wikilink]]` edges from note content, upserts `:Note`/`:NoteChunk` nodes, and keeps vector indexes in sync on every note save.
 
@@ -255,7 +255,7 @@ To guarantee enterprise-grade data isolation when switching accounts on shared d
 
 ## 6. API Endpoints Map
 
-Protected routes require an `Authorization: Bearer <JWT>` header. AI endpoints are **BYOK and public**: the client sends its provider key in the request body (`/assist` requires auth only when `WEB_SEARCH_REQUIRE_AUTH=true`).
+Protected routes require an `Authorization: Bearer <JWT>` header. AI endpoints are **BYOK but authenticated**: the client sends its provider key in the request body together with its session token, and every embedding/search query is scoped to the caller (`userId` is stored on each vector chunk and filtered on every search). Only `/assist/capabilities` is public.
 
 | Endpoint | Method | Auth | Description | Request Payload / Params | Response |
 | :--- | :---: | :---: | :--- | :--- | :--- |
@@ -271,12 +271,12 @@ Protected routes require an `Authorization: Bearer <JWT>` header. AI endpoints a
 | `/api/notes/{id}` | `PUT` | Bearer | Update note and rebuild `LINKS_TO` edges in Neo4j | Path: `id`, Body: `NotePayload` | `200 OK Note` |
 | `/api/notes/{id}` | `DELETE` | Bearer | Delete note from Mongo and Neo4j (`DETACH DELETE`) | Path: `id` | `200 OK {"message": "Note deleted"}` |
 | `/api/graph` | `GET` | Bearer | Cytoscape-formatted graph nodes & edges (Neo4j `LINKS_TO`) | None | `200 OK [{"data": {"id", "label"}}, {"data": {"id", "source", "target"}}]` |
-| `/chat` | `POST` | Public (BYOK) | Graph-RAG completion: optional vault vector top-k injected as system context, then streamed | `{"messages", "provider", "model", "api_key", "use_vault", "temperature", "max_tokens"}` | `text/event-stream` (SSE token chunks) |
-| `/assist` | `POST` | Public (BYOK) * | Editor copilot: vault search + optional web search, injected as `<context>` block (rate-limited 30/min) | `AssistRequest` (messages, vault, web settings) | SSE: `meta` event (sources, token estimate), token chunks, `[DONE]` |
-| `/agent` | `POST` | Public (BYOK) | Tool-using agent stream | `AgentRequest` | `text/event-stream` |
-| `/models` | `POST` | Public (BYOK) | List models available for a provider | `{"provider": "...", "api_key": "..."}` | `200 OK {"provider": "...", "models": ["..."]}` |
-| `/api/plugins/market` | `GET` | Public | Fetch community plugin listings (source `code` stripped) | None | `200 OK [PluginManifest, ...]` |
-| `/api/plugins/market/{id}` | `GET` | Public | Fetch single plugin including source `code` | Path: `id` (`pluginId`) | `200 OK PluginManifest` |
+| `/chat` | `POST` | Bearer (BYOK) | Graph-RAG completion: optional vault vector top-k injected as system context, then streamed | `{"messages", "provider", "model", "api_key", "use_vault", "temperature", "max_tokens"}` | `text/event-stream` (SSE token chunks) |
+| `/assist` | `POST` | Bearer (BYOK) | Editor copilot: vault search + optional web search, injected as `<context>` block (rate-limited 60/min) | `AssistRequest` (messages, vault, web settings) | SSE: `meta` event (sources, token estimate), token chunks, `[DONE]` |
+| `/agent` | `POST` | Bearer (BYOK) | Tool-using agent stream | `AgentRequest` | `text/event-stream` |
+| `/models` | `POST` | Bearer (BYOK) | List models available for a provider | `{"provider": "...", "api_key": "..."}` | `200 OK {"provider": "...", "models": ["..."]}` |
+| `/api/plugins/market` | `GET` | Bearer | Fetch community plugin listings (source `code` stripped) | None | `200 OK [PluginManifest, ...]` |
+| `/api/plugins/market/{id}` | `GET` | Bearer | Fetch single plugin including source `code` | Path: `id` (`pluginId`) | `200 OK PluginManifest` |
 | `/api/plugins/publish` | `POST` | Bearer | Create or replace a plugin; existing `pluginId` replaceable only by same author | JSON `PluginPublishRequest` (`pluginId`, `name`, `author`, `version`, `readme`, `code`, ...) | `200 OK PluginManifest` |
 
 `*` Auth required only when `WEB_SEARCH_REQUIRE_AUTH=true`.
@@ -289,5 +289,5 @@ Protected routes require an `Authorization: Bearer <JWT>` header. AI endpoints a
 2. **Zero Model Training:** In accordance with NoteRoot AI's privacy principles, user vaults are never leveraged for LLM pre-training or fine-tuning.
 3. **Cryptographic Salted Hashing:** User passwords are bcrypt-hashed (cost 12) before storage in MongoDB Atlas — never stored or logged in plaintext.
 4. **BYOK Key Encryption:** Provider API keys are AES-GCM-encrypted at rest (`iv:authTag:ciphertext`) and decrypted only while serving the owning user; production refuses to boot without `ENCRYPTION_KEY`.
-5. **Scope & Transport Enforcement:** JWT (HS256) bearer tokens, `userId`-scoped queries on every note/graph operation, CORS origin allow-listing, and `slowapi` rate limits on AI assist routes.
+5. **Scope & Transport Enforcement:** JWT (HS256) bearer tokens, `userId`-scoped queries on every note/graph operation, CORS origin allow-listing, and per-IP `slowapi` rate limits on every route (stricter on login/signup and AI endpoints). Marketplace plugins are owned by the publishing account.
 6. **State Isolation:** Session logout enforces memory wiping, drop of chat stores, and key namespace boundaries, guaranteeing shared hardware privacy.

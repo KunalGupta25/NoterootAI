@@ -4,7 +4,7 @@ import { useSettingsStore } from '../../stores/settingsStore';
 import { ThemeEngine } from './ThemeEngine';
 import PluginRuntime from './PluginRuntime';
 import { useAuthStore } from '../../stores/authStore';
-import { AI_URL } from '../../lib/constants';
+import { aiFetch } from '../../lib/api';
 import { isBuiltinProvider } from '../../lib/providerConfig';
 
 // ── Google Identity Services (loaded on demand, memoised) ─────────────────────
@@ -292,7 +292,7 @@ export class PluginContext {
       
       if (!apiKey && !customBaseUrl) throw new Error('No AI provider configured in settings.');
       
-      const res = await fetch(`${AI_URL}/chat`, {
+      const res = await aiFetch('/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

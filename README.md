@@ -14,7 +14,7 @@
 | Resource | Link / Access |
 | :--- | :--- |
 | **Production Web App** | [https://noteroot-ai.vercel.app](https://noteroot-ai.vercel.app) |
-| **Backend API (Render)** | [https://noteroot-api.mexus.tech](https://noteroot-api.mexus.tech) |
+| **Backend API (Dokploy)** | [https://noteroot-api.mexus.tech](https://noteroot-api.mexus.tech) |
 | **GitHub Repository** | [https://github.com/kunalgupta25/NoterootAI](https://github.com/kunalgupta25/NoterootAI) |
 | **Recruiter / Demo Email** | `demo@noteroot.ai` |
 | **Recruiter / Demo Password** | `Demo1234!` |
@@ -30,7 +30,7 @@
 - **🧠 Retrieval-Augmented Copilot & Agent:** Notes are chunked and embedded into Neo4j vector indexes linked to `:Note` nodes. The copilot injects score-filtered top-k excerpts as grounded vault context (plus optional Tavily/Brave/SearXNG web search) before synthesis, with clickable citations back into the vault.
 - **⚡ Bring-Your-Own-Key (BYOK) Multi-Provider AI:** One OpenAI-compatible gateway for OpenAI, Gemini, Mistral, Groq, and OpenRouter (Claude, DeepSeek, Llama, …), plus custom base-URL endpoints. Keys are AES-GCM-encrypted per user — zero middleman pricing markups.
 - **📝 Heavy-Duty Mathematical & Rich Canvas:** Tiptap block editor engine with KaTeX LaTeX formula rendering, Mermaid architecture diagrams, syntax-highlighted code blocks, tables, and task lists.
-- **🧩 Secure Plugin Runtime & Marketplace:** Event-driven extensibility framework supporting built-in and community plugins (Markdown Importers, ZIP vault unpackers, Tab Managers, and Theme Engines) inside an isolated execution runtime.
+- **🧩 Secure Plugin Runtime & Marketplace:** Event-driven extensibility framework supporting built-in and community plugins (Markdown Importers, ZIP vault unpackers, Tab Managers, and Theme Engines) executed by a restricted plugin runtime. It hides browser storage/sockets from plugins but is not a security sandbox - only install plugins from authors you trust.
 
 ---
 
@@ -125,9 +125,29 @@ Visit `http://localhost:5173/` in your browser.
 
 | Tier | Platform | Configuration |
 | :--- | :--- | :--- |
-| Frontend | Vercel (`client/`) | Set `VITE_BACKEND_URL` to the backend origin |
-| Backend | Render (Docker) | [`render.yaml`](render.yaml) — single gunicorn worker, health check `/api/health` |
+| Frontend | Vercel (`client/`) | `VITE_BACKEND_URL=https://noteroot-api.mexus.tech` (baked in at build time - redeploy after changing it) |
+| Backend | Dokploy (Docker, `backend/Dockerfile`, domain on port 8000 with Let's Encrypt) | Environment below; health check `/api/health`; single gunicorn worker |
 
+**Backend environment (Dokploy -> Environment):**
+```env
+ENVIRONMENT=production            # anything but development/dev/local/test is treated as production
+JWT_SECRET=<32+ random chars>
+ENCRYPTION_KEY=<64 hex chars>
+MONGODB_URI=...   NEO4J_URI=...   NEO4J_USERNAME=...   NEO4J_PASSWORD=...
+CLIENT_ORIGINS=https://noteroot-ai.vercel.app
+# Vercel preview deployments (optional): exact-match regex for your team's preview hostnames
+CORS_ORIGIN_REGEX=^https://noteroot-ai(-[a-z0-9-]+)*-<vercel-team>\.vercel\.app$
+PLUGIN_ADMIN_EMAILS=<your account email>   # may update marketplace plugins that predate ownership tracking
+```
+
+**CORS checklist (browser shows "NetworkError"/"CORS error" when any of these is wrong):**
+1. `CLIENT_ORIGINS` contains the exact origin the browser shows (scheme + host, no path, no trailing slash).
+2. The API is served over HTTPS (the Vercel site is HTTPS; browsers block mixed content).
+3. `VITE_BACKEND_URL` is set in Vercel and the frontend was redeployed afterwards.
+4. After editing Dokploy environment variables, redeploy the backend.
+5. In Dokploy -> Advanced -> Ports, remove any published host port for 8000: Traefik reaches the container over the Docker network, and a published port exposes the API over plain HTTP, bypassing TLS and the per-IP rate limiting.
+
+Quick check: `curl -i -X OPTIONS https://noteroot-api.mexus.tech/chat -H "Origin: https://noteroot-ai.vercel.app" -H "Access-Control-Request-Method: POST" -H "Access-Control-Request-Headers: authorization,content-type"` must return `access-control-allow-origin: https://noteroot-ai.vercel.app`.
 Local/alternative stacks ship as [`docker-compose.yml`](docker-compose.yml) and [`railway.toml`](railway.toml).
 
 ---
